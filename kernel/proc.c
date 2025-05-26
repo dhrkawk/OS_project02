@@ -26,6 +26,9 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+// for thread - shared_sz
+struct spinlock shared_sz_lock;
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -125,6 +128,17 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
+  p->is_thread = 0;
+  p->thread_stack = 0;
+  p->exited = 0;
+  p->trapframe_va = TRAPFRAME;
+  p->sz = 0;
+  p->tid = 0;       
+  p->nexttid = 1; 
+  acquire(&shared_sz_lock);
+  p->shared_sz = &p->sz;
+  release(&shared_sz_lock);
+
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -149,21 +163,89 @@ found:
   return p;
 }
 
+static struct proc*
+allocthread(struct proc *parent)
+{
+  struct proc *t;
+  for (t = proc; t < &proc[NPROC]; t++) {
+    acquire(&t->lock);
+    if (t->state == UNUSED) {
+      goto found;
+    }
+    release(&t->lock);
+  }
+  return 0;
+
+found:
+  t->pid = allocpid();
+  t->state = USED;
+  t->is_thread = 1;
+  t->tid = parent->nexttid++;
+
+  t->pagetable = parent->pagetable;  // 스레드는 부모와 같은 주소 공간 공유
+  acquire(&shared_sz_lock);
+  t->sz = *parent->shared_sz;        // 안전을 위해 현재 sz 크기를 지역 변수로 복사
+  t->shared_sz = parent->shared_sz;  // 공유 포인터 설정 
+  release(&shared_sz_lock);
+
+  // trapframe은 스레드마다 따로 필요
+  if ((t->trapframe = (struct trapframe *)kalloc()) == 0) {
+    freeproc(t);
+    release(&t->lock);
+    return 0;
+  }
+
+  // 스레드 공통 필드 초기화
+  t->thread_stack = 0;
+  t->exited = 0;
+  t->trapframe_va = TRAPFRAME;  // clone()에서 덮어씀
+
+  // context 설정
+  memset(&t->context, 0, sizeof(t->context));
+  t->context.ra = (uint64)forkret;
+  t->context.sp = t->kstack + PGSIZE;
+
+  return t;
+}
+
+
 // free a proc structure and the data hanging from it,
 // including user pages.
 // p->lock must be held.
 static void
 freeproc(struct proc *p)
 {
-  if(p->trapframe)
-    kfree((void*)p->trapframe);
-  p->trapframe = 0;
-  p->trapframe_va = 0;
-  if(p->pagetable)
+  if (p->trapframe) {
+    // pagetable이 살아 있을 때만 매핑 해제
+    if (p->pagetable && p->trapframe_va != 0) {
+      if (p->is_thread) {
+        printf("thread: trying to unmap va 0x%lx (pid: %d)\n", p->trapframe_va, p->pid);
+        uvmunmap(p->pagetable, p->trapframe_va, 1, 0);
+      }
+    }
+    kfree((void *)p->trapframe);
+    p->trapframe = 0;
+  }
+
+  //프로세스는 pagetable 해제
+  if (p->is_thread == 0 && p->pagetable){
+    printf("process %d : proc_freepagetable target pagetable = 0x%p\n",p->pid, p->pagetable);
     proc_freepagetable(p->pagetable, p->sz);
+  }
+
   p->pagetable = 0;
+
+  p->trapframe_va = 0;
+  p->thread_stack = 0;
+  p->exited = 0;
+  p->is_thread = 0;
   p->sz = 0;
+  acquire(&shared_sz_lock);
+  p->shared_sz = 0;
+  release(&shared_sz_lock);
+
   p->pid = 0;
+  p->tid = 0;
   p->parent = 0;
   p->name[0] = 0;
   p->chan = 0;
@@ -171,6 +253,7 @@ freeproc(struct proc *p)
   p->xstate = 0;
   p->state = UNUSED;
 }
+
 
 // Create a user page table for a given process, with no user memory,
 // but with trampoline and trapframe pages.
@@ -196,7 +279,7 @@ proc_pagetable(struct proc *p)
 
   // map the trapframe page just below the trampoline page, for
   // trampoline.S.
-  if(mappages(pagetable, p->trapframe_va = TRAPFRAME, PGSIZE,
+  if(mappages(pagetable, p->trapframe_va, PGSIZE,
               (uint64)(p->trapframe), PTE_R | PTE_W) < 0){
     uvmunmap(pagetable, TRAMPOLINE, 1, 0);
     uvmfree(pagetable, 0);
@@ -260,10 +343,12 @@ userinit(void)
 int
 growproc(int n)
 {
-  uint64 sz;
+  
   struct proc *p = myproc();
 
-  sz = p->sz;
+  acquire(&p->lock);
+  acquire(&shared_sz_lock);
+  uint64 sz = *p->shared_sz;
   if(n > 0){
     if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
       return -1;
@@ -271,7 +356,13 @@ growproc(int n)
   } else if(n < 0){
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
-  p->sz = sz;
+  
+  *p->shared_sz = sz;
+
+  release(&shared_sz_lock);
+  release(&p->lock);
+
+  
   return 0;
 }
 
@@ -296,6 +387,9 @@ fork(void)
     return -1;
   }
   np->sz = p->sz;
+  acquire(&shared_sz_lock);
+  np->shared_sz = &np->sz;
+  release(&shared_sz_lock);
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -326,6 +420,110 @@ fork(void)
   return pid;
 }
 
+int
+clone(void (*fcn)(void*, void*), void *arg1, void *arg2, void *stack)
+{
+  struct proc *p = myproc();
+  struct proc *np;
+
+  if (stack == 0){
+    return -1;
+  }
+    
+  if ((np = allocthread(p)) == 0){
+    return -1; 
+  }
+    
+
+  *(np->trapframe) = *(p->trapframe);
+  np->trapframe->epc = (uint64)fcn;
+  np->trapframe->sp = (uint64)stack + PGSIZE;
+  np->trapframe->a0 = (uint64)arg1;
+  np->trapframe->a1 = (uint64)arg2;
+
+  np->pagetable = p->pagetable;
+  np->sz = p->sz;
+
+  for (int i = 0; i < NOFILE; i++)
+    if (p->ofile[i])
+      np->ofile[i] = filedup(p->ofile[i]);
+  np->cwd = idup(p->cwd);
+
+  struct proc *orig_parent = p;
+  if (p->is_thread)
+    orig_parent = p->parent;
+
+  safestrcpy(np->name, p->name, sizeof(p->name));
+  np->parent = orig_parent;
+  np->is_thread = 1;
+  np->thread_stack = (void *)stack;
+  np->exited = 0;
+
+  np->trapframe_va = TRAPFRAME - (np->tid + 1) * PGSIZE;
+  if (mappages(np->pagetable, np->trapframe_va, PGSIZE,
+              (uint64)np->trapframe, PTE_R | PTE_W) < 0) {
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
+
+  np->state = RUNNABLE;
+  release(&np->lock);
+  return np->pid;
+}
+
+int
+join(void **stack)
+{
+  struct proc *p;
+  struct proc *curproc = myproc();
+  int pid;
+
+  acquire(&wait_lock);
+  for (;;) {
+    // 종료된 자식 thread를 찾기
+    for (p = proc; p < &proc[NPROC]; p++) {
+      if (p->is_thread && p->parent == curproc) {
+        acquire(&p->lock);
+        if (p->exited == 1) {
+          // 종료된 thread 발견
+          // 커널 주소인 p->thread_stack을 유저 공간으로 복사
+          // stack 없으면 copyout 실행 안되게 or로 처리
+          if (p->thread_stack == 0 ||copyout(curproc->pagetable, (uint64)stack,
+                      (char *)&p->thread_stack, sizeof(void *)) < 0) {
+            release(&p->lock);
+            release(&wait_lock);
+            return -1;
+          }
+
+          pid = p->pid;
+          freeproc(p);  // 커널 자원 해제
+          release(&p->lock);
+          release(&wait_lock);
+          return pid;
+        }
+        release(&p->lock);
+      }
+    }
+
+    // 더 이상 기다릴 스레드가 없거나 종료된 게 없을 경우
+    int havekids = 0;
+    for (p = proc; p < &proc[NPROC]; p++) {
+      if (p->is_thread && p->parent == curproc) {
+        havekids = 1;
+        break;
+      }
+    }
+    if (!havekids || killed(curproc)) {
+      release(&wait_lock);
+      return -1;
+    }
+
+    // wait_lock을 가지고 sleep()
+    sleep(curproc, &wait_lock);
+  }
+}
+
 // Pass p's abandoned children to init.
 // Caller must hold wait_lock.
 void
@@ -349,8 +547,31 @@ exit(int status)
 {
   struct proc *p = myproc();
 
+  if (p->is_thread) {
+    thread_exit(); 
+    return;
+  }
+
+  printf("[exit] pid=%d (cpu %d) noff=%d\n", p->pid, cpuid(), mycpu()->noff);
+
   if(p == initproc)
     panic("init exiting");
+
+  // for thread
+  kill_threads(p);
+
+  // after kill_threads(p);
+  for (struct proc *t = proc; t < &proc[NPROC]; t++) {
+  if (t != p && t->pagetable == p->pagetable && t->is_thread) {
+    while (1) {
+      acquire(&t->lock);
+      int done = (t->state == ZOMBIE || t->state == UNUSED);
+      release(&t->lock);
+      if (done) break;
+      yield();
+    }
+  }
+}
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
@@ -384,6 +605,32 @@ exit(int status)
   // Jump into the scheduler, never to return.
   sched();
   panic("zombie exit");
+}
+
+void
+thread_exit()
+{
+    struct proc *p = myproc();
+    printf("[thread_exit] p->pid=%d, p->parent->pid=%d\n", p->pid, p->parent->pid);
+
+    // proc.c의 exit랑 비교
+    // 파일 디스크립터나 cwd 등은 공유 자원이므로 닫지 않음
+    // 스레드는 자식이 없음 → 자식 처리도 없음
+    acquire(&wait_lock);
+
+    acquire(&p->lock);
+
+    // 상태 설정
+    p->exited = 1;         // join()에서 이걸 보고 수거함
+    p->state = ZOMBIE;     
+
+    release(&wait_lock);
+    
+    wakeup(p->parent);
+
+    // 스케줄러로 전환
+    sched();
+    panic("zombie thread should not return");  // 이 아래는 실행되지 않아야 함
 }
 
 // Wait for a child process to exit and return its pid.
@@ -496,8 +743,9 @@ sched(void)
 
   if(!holding(&p->lock))
     panic("sched p->lock");
-  if(mycpu()->noff != 1)
+  if(mycpu()->noff != 1){
     panic("sched locks");
+  }
   if(p->state == RUNNING)
     panic("sched running");
   if(intr_get())
@@ -603,6 +851,7 @@ kill(int pid)
   for(p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
     if(p->pid == pid){
+      kill_threads(p);
       p->killed = 1;
       if(p->state == SLEEPING){
         // Wake process from sleep().
@@ -615,6 +864,23 @@ kill(int pid)
   }
   return -1;
 }
+
+//exec에서 전체 스레드 kill할 때 사용
+//proc.c의 kill 참고
+void
+kill_threads(struct proc *p)
+{
+  for (struct proc *t = proc; t < &proc[NPROC]; t++) {
+    if (t != p && t->pagetable == p->pagetable && t->is_thread) {
+      acquire(&t->lock);
+      t->killed = 1;
+      if (t->state == SLEEPING)
+        t->state = RUNNABLE;
+      release(&t->lock);
+    }
+  }
+}
+
 
 void
 setkilled(struct proc *p)

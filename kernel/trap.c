@@ -41,20 +41,27 @@ usertrap(void)
   if((r_sstatus() & SSTATUS_SPP) != 0)
     panic("usertrap: not from user mode");
 
+
   // send interrupts and exceptions to kerneltrap(),
   // since we're now in the kernel.
   w_stvec((uint64)kernelvec);
 
   struct proc *p = myproc();
+
+  //for thread
+  if (killed(p)) {
+    if (p->is_thread){
+      thread_exit();
+    }
+    else
+      exit(-1);
+  }
   
   // save user program counter.
   p->trapframe->epc = r_sepc();
   
   if(r_scause() == 8){
     // system call
-
-    if(killed(p))
-      exit(-1);
 
     // sepc points to the ecall instruction,
     // but we want to return to the next instruction.
@@ -73,8 +80,7 @@ usertrap(void)
     setkilled(p);
   }
 
-  if(killed(p))
-    exit(-1);
+  
 
   // give up the CPU if this is a timer interrupt.
   if(which_dev == 2)

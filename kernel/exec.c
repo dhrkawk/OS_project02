@@ -31,6 +31,31 @@ exec(char *path, char **argv)
   pagetable_t pagetable = 0, oldpagetable;
   struct proc *p = myproc();
 
+  // for thread
+  kill_threads(p);
+
+  // after kill_threads(p);
+  for (struct proc *t = proc; t < &proc[NPROC]; t++) {
+    if (t != p && t->pagetable == p->pagetable && t->is_thread) {
+      while (1) {
+        acquire(&t->lock);
+        int done = (t->state == ZOMBIE || t->state == UNUSED);
+        release(&t->lock);
+        if (done) break;
+        yield();
+      }
+    }
+  }
+
+  oldpagetable = p->pagetable;
+  if (p->parent && p->parent->pagetable == oldpagetable && p->parent->is_thread == 0) {
+    acquire(&p->parent->lock);
+    p->parent->killed = 1;
+    if (p->parent->state == SLEEPING)
+      p->parent->state = RUNNABLE;
+    release(&p->parent->lock);
+  }
+
   begin_op();
 
   if((ip = namei(path)) == 0){
@@ -45,6 +70,12 @@ exec(char *path, char **argv)
 
   if(elf.magic != ELF_MAGIC)
     goto bad;
+
+  if (p->is_thread) {
+    uvmunmap(p->pagetable, p->trapframe_va, 1, 0);
+    p->trapframe_va = TRAPFRAME;
+  }
+
 
   if((pagetable = proc_pagetable(p)) == 0)
     goto bad;
@@ -72,8 +103,10 @@ exec(char *path, char **argv)
   end_op();
   ip = 0;
 
-  p = myproc();
-  uint64 oldsz = p->sz;
+  p->is_thread = 0;       // 현재 프로세스 스레드 관련 정보 초기화
+  acquire(&shared_sz_lock);
+  p->shared_sz = &p->sz;  // lock 잡고 sz 공유 포인터 초기화
+  release(&shared_sz_lock);
 
   // Allocate some pages at the next page boundary.
   // Make the first inaccessible as a stack guard.
@@ -119,14 +152,11 @@ exec(char *path, char **argv)
     if(*s == '/')
       last = s+1;
   safestrcpy(p->name, last, sizeof(p->name));
-    
-  // Commit to the user image.
-  oldpagetable = p->pagetable;
+
   p->pagetable = pagetable;
   p->sz = sz;
   p->trapframe->epc = elf.entry;  // initial program counter = main
   p->trapframe->sp = sp; // initial stack pointer
-  proc_freepagetable(oldpagetable, oldsz);
 
   return argc; // this ends up in a0, the first argument to main(argc, argv)
 

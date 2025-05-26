@@ -105,4 +105,15 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  // for thread
+  int is_thread;                    // 1이면 thread, 0이면 process
+  void *thread_stack;               // 유저가 넘긴 스택 포인터
+  int exited;                       // 종료 여부 (join용)
+  uint64 *shared_sz;                // 모든 스레드가 접근하는 sz포인터
+  int tid;                          // trapframe 매핑용
+  int nexttid;                      // tid 추적 카운터
 };
+
+extern struct proc proc[NPROC];
+extern struct spinlock shared_sz_lock;

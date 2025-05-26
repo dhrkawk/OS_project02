@@ -1,3 +1,8 @@
+#ifndef USER_H
+#define USER_H
+
+#include "thread.h"
+
 struct stat;
 
 // system calls
@@ -22,6 +27,9 @@ int getpid(void);
 char* sbrk(int);
 int sleep(int);
 int uptime(void);
+int clone(uint64 fcn, uint64 arg1, uint64 arg2, uint64 stack);
+int join(void **stack);
+
 
 // ulib.c
 int stat(const char*, struct stat*);
@@ -38,6 +46,9 @@ int atoi(const char*);
 int memcmp(const void *, const void *, uint);
 void *memcpy(void *, const void *, uint);
 
+
 // umalloc.c
 void* malloc(uint);
 void free(void*);
+
+#endif

@@ -7,15 +7,17 @@
 int
 thread_create(void (*start_routine)(void*, void*), void *arg1, void *arg2)
 {
-    void *stack = malloc(PGSIZE); 
-    if (stack == 0){
+    void *raw = malloc(2 * PGSIZE);
+    if (raw == 0){
         return -1;
     }
+
+    void *stack = (void *)(((uint64)raw + PGSIZE - 1) & ~(PGSIZE - 1));
 
     int tid = clone((uint64)start_routine, (uint64)arg1, (uint64)arg2, (uint64)stack);
 
     if (tid < 0) {
-        free(stack); // 실패 시 스택 해제
+        free(raw); // 실패 시 스택 해제
         return -1;
     }
     return tid;

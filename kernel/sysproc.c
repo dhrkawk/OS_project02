@@ -107,7 +107,8 @@ sys_clone(void)
   argaddr(2, &arg2);
   argaddr(3, &stack);
 
-  if (stack == 0){
+  if (stack == 0 || stack % PGSIZE != 0){
+    printf("sysclone check\n");
     return -1;
   }
 

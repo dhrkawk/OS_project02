@@ -141,6 +141,7 @@ UPROGS=\
 	$U/_zombie\
 	$U/_thread_fcn\
 	$U/_thread_test\
+	$U/_test_exec\
 	
 
 

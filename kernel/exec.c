@@ -7,6 +7,8 @@
 #include "defs.h"
 #include "elf.h"
 
+extern void usertrap(void);
+extern pagetable_t kernel_pagetable;
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
 int flags2perm(int flags)
@@ -28,8 +30,29 @@ exec(char *path, char **argv)
   struct elfhdr elf;
   struct inode *ip;
   struct proghdr ph;
-  pagetable_t pagetable = 0, oldpagetable;
+  pagetable_t pagetable = 0;
   struct proc *p = myproc();
+
+  begin_op();
+
+  if((ip = namei(path)) == 0){
+    end_op();
+    return -1;
+  } 
+  ilock(ip);
+
+  // Check ELF header
+  if(readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
+    goto bad;
+
+  if(elf.magic != ELF_MAGIC)
+    goto bad;
+
+  if (p->is_thread) {
+    uvmunmap(p->pagetable, p->trapframe_va, 1, 0);
+    p->trapframe_va = TRAPFRAME;
+    
+  }
 
   // for thread
   kill_threads(p);
@@ -47,35 +70,14 @@ exec(char *path, char **argv)
     }
   }
 
-  oldpagetable = p->pagetable;
-  if (p->parent && p->parent->pagetable == oldpagetable && p->parent->is_thread == 0) {
-    acquire(&p->parent->lock);
-    p->parent->killed = 1;
-    if (p->parent->state == SLEEPING)
-      p->parent->state = RUNNABLE;
-    release(&p->parent->lock);
-  }
-
-  begin_op();
-
-  if((ip = namei(path)) == 0){
-    end_op();
-    return -1;
-  }
-  ilock(ip);
-
-  // Check ELF header
-  if(readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
-    goto bad;
-
-  if(elf.magic != ELF_MAGIC)
-    goto bad;
-
-  if (p->is_thread) {
-    uvmunmap(p->pagetable, p->trapframe_va, 1, 0);
-    p->trapframe_va = TRAPFRAME;
-  }
-
+  // oldpagetable = p->pagetable;
+  // if (p->parent && p->parent->pagetable == oldpagetable && p->parent->is_thread == 0) {
+  //   acquire(&p->parent->lock);
+  //   p->parent->killed = 1;
+  //   if (p->parent->state == SLEEPING)
+  //     p->parent->state = RUNNABLE;
+  //   release(&p->parent->lock);
+  // }
 
   if((pagetable = proc_pagetable(p)) == 0)
     goto bad;

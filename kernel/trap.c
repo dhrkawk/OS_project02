@@ -80,7 +80,6 @@ usertrap(void)
     setkilled(p);
   }
 
-  
 
   // give up the CPU if this is a timer interrupt.
   if(which_dev == 2)
